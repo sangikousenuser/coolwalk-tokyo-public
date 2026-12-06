@@ -1,0 +1,17 @@
+node_modules
+.nuxt
+.output
+.wrangler
+.data
+dist
+coverage
+.env
+.env.*
+!.env.example
+*.log
+__pycache__
+.pytest_cache
+.venv
+.DS_Store
+.dev.vars
+.dev.vars.*
