@@ -1,109 +1,170 @@
-# CoolWalk Tokyo プロトタイプ
+# CoolWalk Tokyo
 
-「最短ではなく、その時間に一番涼しく歩きやすい道」を提案する、CoolWalk Tokyo 要件定義書 v0.2 の縦切り実装です。住所・駅名・施設名・現在地を使い、任意の出発地から目的地までの歩行ルートを検索できます。
+**最短より、最涼ルート。** 建物の影・街路樹・地下通路を、歩く日時の太陽位置に合わせて評価し、「その時間にいちばん涼しく歩ける道」を提案する徒歩ナビです。
 
-## 実装範囲
+都知事杯オープンデータ・ハッカソン2026 に向けて個人で開発しました。
 
-- Nuxt 4 / Vue 3 / TypeScript / Google Maps JavaScript API
-- Google Places Autocompleteによる駅・建物・施設候補
-- Google Routes Library（未有効時はMaps JavaScript APIのGoogle歩行経路）による最短ルートと代替・左右コリドー候補のCoolWalk比較
-- Overpassから建物・樹木・地下／屋内を分割取得し、部分障害時も継続する日時別の影・日陰率推定
-- 5mサンプルのCool Point、Sun Streak Penalty、Cooling Reset、0〜100正規化
-- 最短 / CoolWalk 比較、時刻スライダーによる影・ルート更新
-- 同一ページ内だけで検索結果を再利用するセッションメモリ（最大8件、旧版の永続キャッシュも画面から削除）
-- Google道路地図上への最短／CoolWalkルート、影、街路樹、地下・屋内区間の重ね合わせ
-- Browser Geolocation API、GPS精度フィルター、マップマッチング、残距離・時間
-- 方向差による曲がり角分類、連続逸脱検知、現在時刻での再ルート、20m到着判定
-- Hono / Cloudflare Workers API、Zod応答検証、タイムアウト、キャッシュ、R2読み出し口
-- CityGMLをメッシュGeoJSONへ変換するPLATEAU Python前処理
-- `newicon.png`を使用したPWA manifest / favicon / service worker
+- **デモ:** <https://coolwalk-tokyo-api.tokyo-odh-095.workers.dev>
+  （例: 出発地「御茶ノ水駅」、目的地「東京ドーム」で検索）
+- **発表資料:** [2分ピッチ PDF](./output/pdf/CoolWalk_Tokyo_2min_pitch_2026.pdf)
 
-## データ接続の境界
+![最短ルートとCoolWalkルートの比較画面](./output/submission/screenshots/01_route_comparison_1600x900.png)
 
-任意地点の候補、地点解決、歩行ルートはGoogle Maps Platformに接続済みです。最短はGoogleの基準ルートをそのまま表示し、CoolWalkは形状が異なるGoogle候補のうち最短距離+20%以内を日陰評価します。建物・樹木・地下／屋内の環境データだけを公開Overpassから取得するため、審査用の低トラフィックデモに限定します。
+> 御茶ノ水駅 → 東京ドーム（8/23 17:00）。3分多く歩く代わりに、最大連続日なたを 702m → 372m に減らせるルートを提示しています。
 
-本番公開では各サービスをセルフホストするか、SLA付きプロバイダーへ変更してください。PLATEAUの前処理機能とR2読み出し口はありますが、任意地点検索時の建物は現状OSMを使用し、PLATEAU全量には接続していません。詳細は[実装状況](./docs/IMPLEMENTATION_STATUS.md)と[データソース](./DATA_SOURCES.md)を参照してください。
+## なぜ作ったか
 
-## 起動
+全国の熱中症による救急搬送は、2021年の約4.8万人から2024年の約9.8万人へ、3年で約2倍に増えています。一方で、一般的な経路検索は距離と時間が中心で、時刻によって動く建物の影や、街路樹・地下通路を「選ぶ理由」にできません。
+
+自分自身、真夏は暑さで外に出る気が起きず、日傘を差しても照り返しがつらいと感じていました。「少し遠くても涼しい道」を、数字で比べて選べるようにしたいと考えたのが出発点です。
+
+## 主な機能
+
+| 機能 | 内容 |
+|---|---|
+| ルート比較 | Google の最短ルートと CoolWalk ルートを、所要時間・距離・推定日陰率・最大連続日なた・Cool Score で並べて比較 |
+| 時刻による再評価 | 10:00〜18:00 のスライダーで時刻を動かすと、建物の影とルート評価がその場で再計算される |
+| 地図への重ね合わせ | 建物の影、街路樹、地下・屋内区間、長い日なた区間を色分けして表示 |
+| GPS ナビ | 現在地への追従、曲がり角の案内、「約120m先に日陰」などの先読み、ルートを外れたときの自動再検索 |
+| 周辺の涼みスポット | 給水スポット・公園・クールスポット・ミストを表示（参考情報のみ。スコアには使わない） |
+| PWA | ホーム画面に追加してアプリのように使える |
+
+<table>
+  <tr>
+    <td width="68%"><img src="./output/submission/screenshots/02_shadow_time_analysis_1600x900.png" alt="14時の建物影とルート上の日陰判定"></td>
+    <td width="32%"><img src="./docs/qa/navigation-mobile.jpg" alt="スマートフォンのナビ画面"></td>
+  </tr>
+  <tr>
+    <td>時刻を 14:00 に変えると影が短くなり、この時間は最短ルートがそのまま最適と判定される</td>
+    <td>スマートフォンのナビ画面</td>
+  </tr>
+</table>
+
+## 仕組み
+
+```mermaid
+flowchart LR
+  A[出発地・目的地<br>Google Places] --> B[歩行ルート候補<br>Google Routes<br>最短 + 代替 + 左右コリドー]
+  B --> C[環境データ取得<br>OSM 建物・樹木・地下/屋内<br>Overpass 経由]
+  C --> D[太陽位置 SunCalc<br>→ 建物ごとの影ポリゴン]
+  D --> E[ルートを 5m ごとに<br>日陰 / 樹木 / 日なた判定]
+  E --> F[Cool Score で比較<br>最短 +20% 以内から選択]
+  F --> G[地図表示・GPS ナビ]
+```
+
+### 影の計算
+
+影の長さは `建物の高さ ÷ tan(太陽高度)`（上限 250m）で求め、太陽と反対の方向へ建物の形を投影して影ポリゴンを作ります。たとえば高さ 30m の建物は、太陽高度 30° のとき約 52m の影を落とします。ルート上に 5m 間隔で置いた点が影ポリゴンに入れば日陰、地下・屋内・屋根付き通路も日陰として扱います。
+
+### Cool Score
+
+日陰率・街路樹率・日なたの途切れやすさを加点し、長く続く日なたを減点して 0〜100 に収めます。
+
+```
+Cool Score = 15 + 日陰率×65 + 街路樹率×15 + 連続性×20 − 長い日なたペナルティ
+```
+
+日なたが 20m を超えて続くと段階的に減点が大きくなり、日陰に入ると連続距離がリセットされます。候補は「最短距離の +20% 以内」に限り、その中で最高点のルートを選びます。最短ルートのほうが涼しければ、そのまま最短ルートを採用します。
+
+## 工夫した点
+
+- **候補が同じ道ばかりにならないようにした**
+  Google の代替ルートだけでは似た経路しか出ないことが多かったため、出発地と目的地を結ぶ線の左右に経由点を置いた「コリドー候補」を追加し、形の異なる候補を比較できるようにしました。
+- **建物を突き抜けるルートを除外した**
+  5m ごとの点が建物の内部に入る区間を検出し、建物を貫通する候補を除外しています。地下・屋内通路は除外せず、日陰として使えるようにしています。
+- **外部 API が一部落ちても止まらないようにした**
+  建物・樹木・屋根付き通路をカテゴリごとに分けて並列に取得し、一部が失敗しても取れたデータで評価を続けます。すべて失敗した場合は太陽位置のみの控えめな推定に切り替えます。
+- **利用規約を確認し、それに合わせて設計を変えた**
+  公開の OSM ルーティングサーバー（Valhalla / OSRM / Nominatim）の利用条件を確認し、公開デモでは経路取得を Google Routes に一本化しました。Google 由来の検索結果は永続キャッシュせず、ページ内のメモリにだけ保持しています。OSM の帰属表示、利用規約、プライバシーポリシーも用意しました。確認内容は [API・データ利用規約確認](./output/submission/API・データ利用規約確認.md) にまとめています。
+- **テストを書いて計算を検証した**
+  影の計算、スコア、ルート選択、GPS の逸脱判定、API の入出力検証などを Vitest で 33 ケース、PLATEAU 前処理を Python で 2 ケーステストしています。
+
+## 技術スタック
+
+| 領域 | 使用技術 |
+|---|---|
+| フロントエンド | Nuxt 4 / Vue 3 / TypeScript / PWA (`@vite-pwa/nuxt`) |
+| 地図・経路 | Google Maps JavaScript API / Places API (New) / Routes API |
+| 影・スコア計算 | SunCalc、自作の幾何計算（`shared/`） |
+| API | Hono / Zod（入出力検証）/ Cloudflare Workers |
+| 配信・ストレージ | Cloudflare Workers Static Assets / R2 |
+| データ | OpenStreetMap（Overpass API）、東京都オープンデータ、PLATEAU（前処理のみ） |
+| GIS 前処理 | Python（CityGML → メッシュ単位の GeoJSON） |
+| テスト | Vitest / Python unittest |
+
+## 開発体制
+
+企画、要件定義、アルゴリズム設計、フロントエンドと API の実装、テスト、デプロイ、発表資料の作成まで、すべて個人で担当しました。
+
+実装には生成AI（OpenAI Codex）を活用しました。要件の分解、実装案の比較、コードとテストの作成、ブラウザでの動作確認に使っています。出力はそのまま採用せず、実際のルートで日陰率や影の表示を確かめ、利用規約やデータの出典も公式情報で照合したうえで取り込みました。
+
+## 現在の課題と今後
+
+- 時間帯や場所によっては最短ルートと同じ結果になり、必ず涼しい道が見つかるわけではありません。
+- 影は建物の高さからの近似です。OSM の高さ情報が欠けている建物は既定値で計算しており、樹冠の透け具合や地形も考慮していません。
+- 建物・樹木データは公開の Overpass API から取得しているため、低トラフィックのデモ用途に限っています。
+- 今後は、実測による影推定の補正、PLATEAU の 3D 建物データの本格的な利用、SLA のあるデータ基盤への移行に取り組みたいと考えています。
+
+## ローカルで動かす
+
+Node.js と、Maps JavaScript API・Places API (New)・Routes API を有効にした Google Maps のブラウザ用 API キーが必要です。
 
 ```bash
 npm install
-npm run worker:dev
+echo 'GOOGLE_MAPS_BROWSER_KEY=<your-key>' > worker/.dev.vars
+npm run worker:dev   # API: http://127.0.0.1:8787
 ```
 
 別のターミナルで:
 
 ```bash
-npm run dev
+npm run dev          # 画面: http://localhost:3000
 ```
 
-フロントエンドは通常 `http://localhost:3000`、Workers APIは `http://127.0.0.1:8787` で起動します。位置情報はlocalhostまたはHTTPSでのみ利用できます。APIの接続先は環境変数で変更できます。
+位置情報は localhost か HTTPS でのみ使えます。
 
-```bash
-NUXT_PUBLIC_COOLWALK_API_BASE=https://api.example.com npm run build
-```
+<details>
+<summary>テスト・デプロイ・PLATEAU 前処理</summary>
 
-Workers側のプロバイダーは `worker/wrangler.jsonc` の次の変数で変更できます。
-
-| 変数 | 用途 |
-|---|---|
-| `OVERPASS_BASE_URL` | 経路周辺の建物・樹木 |
-
-Google Mapsはブラウザ用APIキーをソースへ保存せず、Worker Secretから配信します。Maps JavaScript API、Places API (New)を有効化し、推奨のRoutes Libraryを使う場合はRoutes APIも有効化してください。キーはAPI制限とHTTPリファラー制限で本番ドメインに限定します。
-
-```bash
-npx wrangler secret put GOOGLE_MAPS_BROWSER_KEY --config worker/wrangler.jsonc
-```
-
-Cloudベースの地図IDを使用する場合だけ、任意で `GOOGLE_MAPS_MAP_ID` もWorker Secretとして設定できます。
-
-## Cloudflare Workers
-
-画面とAPIは同じCloudflare Workerへデプロイ済みです。ルートURLではNuxtの静的画面を配信し、`/api/*` と `/health` はWorker APIとして処理します。
-
-- URL: <https://coolwalk-tokyo-api.tokyo-odh-095.workers.dev>
-- R2: `coolwalk-gis-data`（APAC、Binding `GIS_BUCKET`）
-
-再デプロイ（Cloudflare アカウントIDは `CLOUDFLARE_ACCOUNT_ID` 環境変数で指定）:
-
-```bash
-npm run worker:dry-run
-npm run worker:deploy
-```
-
-ローカルのフロントエンドからデプロイ済みAPIを利用する場合:
-
-```bash
-NUXT_PUBLIC_COOLWALK_API_BASE=https://coolwalk-tokyo-api.tokyo-odh-095.workers.dev npm run dev
-```
-
-## API
-
-- `POST /api/plan`: Google歩行ルート候補の日陰評価を実行
-- `/api/geocode`、`/api/routes/*`、`/api/navigation/reroute`: 旧OSMルーティングAPIのためHTTP 410
-- `GET /api/maps/config`: リファラー制限済みGoogle Mapsブラウザ設定
-- `GET /api/data/mesh/:meshCode`: 前処理済みPLATEAUメッシュをR2から取得
-- `GET /health`: ヘルスチェック
-
-## テスト
+### テスト
 
 ```bash
 npm test
-.venv/bin/python -m unittest scripts.tests.test_preprocess_plateau -v
 npm run typecheck
-npx tsc --noEmit -p worker/tsconfig.json
-npm run build
-npm run worker:dry-run
+npm run check        # 型チェック + テスト + ビルド + デプロイのドライラン
 ```
 
-GIS前処理用の環境を初回だけ作る場合:
+PLATEAU 前処理のテスト:
 
 ```bash
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements-gis.txt
+.venv/bin/python -m unittest scripts.tests.test_preprocess_plateau -v
 ```
 
-## PLATEAU前処理
+### デプロイ（Cloudflare Workers）
+
+画面と API は同じ Worker から配信します。ルート URL では Nuxt の静的画面を、`/api/*` と `/health` では API を返します。
+
+```bash
+npx wrangler secret put GOOGLE_MAPS_BROWSER_KEY --config worker/wrangler.jsonc
+CLOUDFLARE_ACCOUNT_ID=<your-account-id> npm run worker:deploy
+```
+
+API キーは Google Cloud Console で、使う API と HTTP リファラーを本番ドメインに限定してください。Cloud ベースの地図 ID を使う場合は、`GOOGLE_MAPS_MAP_ID` も Worker Secret に設定します。
+
+### API
+
+| エンドポイント | 内容 |
+|---|---|
+| `POST /api/plan` | ルート候補の日陰評価 |
+| `GET /api/maps/config` | Google Maps のブラウザ用設定 |
+| `GET /api/data/mesh/:meshCode` | 前処理済み PLATEAU メッシュを R2 から取得 |
+| `GET /health` | ヘルスチェック |
+
+旧 OSM ルーティング API（`/api/geocode`、`/api/routes/*`、`/api/navigation/reroute`）は、利用条件に合わせて HTTP 410 を返します。
+
+### PLATEAU 前処理
 
 ```bash
 .venv/bin/python scripts/preprocess_plateau.py \
@@ -111,19 +172,31 @@ python3 -m venv .venv
   --output ./data/plateau/buildings
 ```
 
-各建物について `measuredHeight` を優先し、欠損時はLOD1 Z範囲、最後に明示的な `estimated-default-10m` を使用します。座標系は `srsName` を読み、属性名やEPSGをデータセット名だけから決め打ちしません。
+建物の高さは `measuredHeight` を優先し、欠けている場合は LOD1 の Z 範囲、それもなければ既定値 10m を使います。
 
-## 構成
+</details>
+
+## ディレクトリ構成
 
 ```text
-app.vue / components/     Nuxt UI、Google Maps、Places候補、GPSナビ
-utils/route-cache.ts      同一ページ内のセッションキャッシュ
-shared/live-routing.ts    実ルートの日陰評価、区間・案内生成
-shared/                   評価、経路、地理、デモ用アルゴリズムfixture
-worker/src/providers.ts   Overpass環境データ接続（旧プロバイダー参照実装を含む）
-worker/src/index.ts       Hono API
-scripts/                  PLATEAU Python前処理
-tests/                    アルゴリズム・APIテスト
+app.vue / components/     画面（地図、地点の入力補完、ルートカード、GPS ナビ）
+composables/              Google Maps / Routes の読み込みと候補生成
+shared/coolwalk-engine.ts Cool Score と日なたペナルティ
+shared/geo.ts             太陽位置・影ポリゴン・点の内外判定
+shared/live-routing.ts    実ルートの日陰評価と案内文の生成
+shared/navigation.ts      GPS の追従・逸脱判定・到着判定
+worker/src/               Hono API と Overpass 接続
+scripts/                  PLATEAU 前処理（Python）
+tests/                    Vitest テスト
 ```
 
-自動テストとブラウザ試験は[実装テスト報告](./docs/TEST_REPORT.md)にまとめています。
+## データの出典
+
+- 地図・経路: Google Maps Platform
+- 建物・樹木・地下/屋内・公園など: © OpenStreetMap contributors（[ODbL](https://www.openstreetmap.org/copyright)）
+- 給水スポット: 東京都水道局「Tokyowater Drinking Station一覧」（CC BY）
+- クールスポット: 東京都熱中症対策ポータル
+
+日陰率や涼しさは推定値です。熱中症対策として、休憩や水分補給をあわせて行ってください。
+
+詳しくは [データソース](./DATA_SOURCES.md)、[実装テスト報告](./docs/TEST_REPORT.md) を参照してください。
